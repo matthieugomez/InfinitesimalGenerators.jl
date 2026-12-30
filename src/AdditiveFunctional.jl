@@ -41,8 +41,9 @@ Return the long-run scaled cumulant generating function of `m` evaluated at `ξ`
     Λ(ξ) = lim_{t→∞} log(E[e^{ξ mₜ}]) / t,
 
 computed as the principal eigenvalue of the tilted generator [`tilted_generator`](@ref)`(m, ξ)`
-by inverse iteration (Hansen and Scheinkman 2009). `r0` is an initial guess for the
-eigenvector (defaults to a vector of ones) and `η0` an initial guess for the eigenvalue.
+by inverse iteration (Hansen and Scheinkman 2009; see [`principal_eigenvalue`](@ref)). `r0` is
+an initial guess for the eigenvector (defaults to a vector of ones) and `η0` an initial guess
+for the eigenvalue.
 Use [`cgf_eigenvector`](@ref) to also obtain the associated eigenvector.
 """
 function cgf(m::AdditiveFunctional, ξ::Number; r0 = nothing, η0 = nothing)
@@ -57,10 +58,10 @@ Return the pair `(Λ(ξ), vector)`: the long-run scaled cumulant generating func
 at `ξ` (as in [`cgf`](@ref)) together with the associated principal eigenvector of the
 tilted generator.
 
-With `side = :right`, the right eigenvector — the Hansen–Scheinkman eigenfunction. With
-`side = :left`, the left eigenvector, normalized to sum to one — the stationary
-distribution of the twisted process, i.e. the distribution over states from which the
-long-run growth of `E[e^{ξ mₜ}]` is achieved.
+With `side = :right`, the right eigenvector, normalized to have unit Euclidean norm — the
+Hansen–Scheinkman eigenfunction. With `side = :left`, the left eigenvector, normalized to sum
+to one — the stationary distribution of the twisted process, i.e. the distribution over states
+from which the long-run growth of `E[e^{ξ mₜ}]` is achieved.
 """
 function cgf_eigenvector(m::AdditiveFunctional, ξ::Number, side::Symbol = :right; r0 = nothing, η0 = nothing)
     𝔸 = tilted_generator(m, ξ)
@@ -94,7 +95,7 @@ rate `δ`, i.e. the ζ such that `cgf(m, ζ) = δ`.
 
 The root is searched for in `bracket`; if `cgf(m, ξ) - δ` has the same sign at both ends,
 an `ArgumentError` reports the two values so the bracket can be moved. Remaining keyword
-arguments are passed to `Roots.fzero`.
+arguments are passed to `Roots.find_zero`.
 """
 function tail_index(m::AdditiveFunctional; δ = 0, verbose = false, r0 = nothing, xatol = 1e-4, bracket = (1e-5, 1e3), kwargs...)
     r0 !== nothing && Base.depwarn("the `r0` keyword argument is deprecated and has no effect", :tail_index)
@@ -109,7 +110,13 @@ function tail_index(m::AdditiveFunctional; δ = 0, verbose = false, r0 = nothing
         throw(ArgumentError("`cgf(m, ξ) - δ` has the same sign at both ends of `bracket = $bracket` " *
             "($flo at ξ = $ξlo and $fhi at ξ = $ξhi), so no tail index was bracketed. " *
             "Pass a `bracket` whose endpoints straddle the root of `cgf(m, ξ) = δ`."))
-    fzero(Λ, ξlo, ξhi; xatol = xatol, kwargs...)
+    ζ = find_zero(Λ, (ξlo, ξhi); xatol = xatol, kwargs...)
+    # Finish with a Newton step. Beyond refining the root, it carries first derivatives when `m`
+    # or `δ` contain dual numbers: bisection only uses the sign of Λ, so it returns a root with
+    # zero derivatives, while the step -Λ(ζ) / Λ'(ζ) has the derivatives given by the implicit
+    # function theorem.
+    h = cbrt(eps(float(one(ζ)))) * max(1, abs(ζ))
+    return ζ - Λ(ζ) * 2 * h / (Λ(ζ + h) - Λ(ζ - h))
 end
 
 """
@@ -117,13 +124,17 @@ end
 
 Closed form for constant coefficients: the tail index of the stationary distribution of a
 size `w` growing as `dw/w = μ dt + σ dZ` (note that `μ` is the arithmetic growth rate of `w`
-itself, equal to the drift of `log w` plus `σ^2/2`) with death rate `δ`.
+itself, equal to the drift of `log w` plus `σ^2/2`) with death rate `δ`. Returns `Inf` when
+`σ = 0` and `μ ≤ 0`, since there is no upper tail.
 """
 function tail_index(μ::Number, σ::Number; δ::Number = 0)
-    if σ > 0
-        (1 - 2 * μ / σ^2 + sqrt((1- 2 * μ / σ^2)^2 + 8 * δ / σ^2)) / 2
+    if !iszero(σ)
+        return (1 - 2 * μ / σ^2 + sqrt((1 - 2 * μ / σ^2)^2 + 8 * δ / σ^2)) / 2
+    elseif μ > 0
+        return δ / μ
     else
-        δ / μ
+        # without volatility, a size that does not grow never reaches the tail
+        return oftype(float(δ * one(μ)), Inf)
     end
 end
 
@@ -159,7 +170,8 @@ function _af_covariance(c::Union{Number, AbstractArray}, X::DiffusionProcess, va
     cv = _af_coefficient(c, X, :covariance)
     for i in eachindex(cv)
         bound = variance[i] * X.σx[i]^2
-        cv[i]^2 <= bound + sqrt(eps(Float64)) * max(1.0, bound) ||
+        # relative tolerance: an absolute one would accept any correlation at small volatilities
+        cv[i]^2 <= (1 + sqrt(eps(Float64))) * bound ||
             throw(ArgumentError("the joint covariance matrix of (dm, dx) must be positive " *
                 "semidefinite: covariance(x)² ≤ variance(x) σ(x)² fails at grid index $i"))
     end
@@ -301,6 +313,7 @@ end
 
 function AdditiveFunctionalDiffusion(X::TX, μm::Tμ, σm::Tσ; ρ::TR = 0.0) where {TX <: DiffusionProcess, Tμ <: AbstractVector{<:Number}, Tσ <: AbstractVector{<:Number}, TR <: Number}
     length(X.x) == length(μm) == length(σm) || throw(ArgumentError("Vector for grid, drift, and volatility should have the same size"))
+    abs(ρ) <= 1 + sqrt(eps(Float64)) || throw(ArgumentError("the correlation `ρ` must be between -1 and 1; got $ρ"))
     AdditiveFunctionalDiffusion{TX, Tμ, Tσ, TR}(X, μm, σm, ρ)
 end
 

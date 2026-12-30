@@ -97,20 +97,22 @@ function _mvd_coefficient_array(x, shape, label::Symbol)
     collect(float.(x))
 end
 
-# positive semidefiniteness up to the same relative tolerance as eigmin(Σ) >= -√eps * scale;
-# closed forms for 1×1 and 2×2 avoid eigmin (cheaper, and they work for generic eltypes
-# such as dual numbers). The buffer Σ can be reused across grid points by the caller.
+# Positive semidefiniteness of a covariance matrix with nonnegative diagonal, up to rounding.
+# The test bears on correlations rather than covariances, so that it does not depend on the
+# units of the states: an absolute tolerance would accept any correlation when variances are
+# small. The buffer Σ can be reused across grid points by the caller.
 function _check_psd(Σ::AbstractMatrix)
-    tol = sqrt(eps(Float64)) * max(1.0, maximum(abs, Σ))
     n = size(Σ, 1)
-    if n == 1
-        return Σ[1, 1] >= -tol
-    elseif n == 2
-        return Σ[1, 1] >= -tol && Σ[2, 2] >= -tol &&
-            (Σ[1, 1] + tol) * (Σ[2, 2] + tol) >= Σ[1, 2]^2
-    else
-        return eigmin(Symmetric(Σ)) >= -tol
+    rtol = sqrt(eps(Float64))
+    # pairwise correlations are at most one; this is sufficient for n <= 2, and it avoids eigmin
+    # (cheaper, and it works for generic eltypes such as dual numbers)
+    for j in 1:n, i in 1:(j - 1)
+        Σ[i, j]^2 <= (1 + rtol) * Σ[i, i] * Σ[j, j] || return false
     end
+    n <= 2 && return true
+    # a state with zero variance has zero covariances by the test above
+    scale = [Σ[i, i] > 0 ? 1 / sqrt(Σ[i, i]) : zero(float(Σ[i, i])) for i in 1:n]
+    return eigmin(Symmetric(scale .* Σ .* scale')) >= -rtol
 end
 
 function _mvd_covariance_pairs(names)
@@ -171,59 +173,26 @@ end
 
 function _mvd_add_cross_derivative!(rows, cols, vals, L, row, I, d1, d2, x1, x2, shape, coefficient)
     iszero(coefficient) && return nothing
-    i1, i2 = I[d1], I[d2]
-    dx1m, dx1p, _ = _fd_grid_steps(x1, i1)
-    dx2m, dx2p, _ = _fd_grid_steps(x2, i2)
-
-    I00 = I
-    Ip0 = _fd_corner(I, d1, i1 + 1, d2, i2, shape)
-    Im0 = _fd_corner(I, d1, i1 - 1, d2, i2, shape)
-    I0p = _fd_corner(I, d1, i1, d2, i2 + 1, shape)
-    I0m = _fd_corner(I, d1, i1, d2, i2 - 1, shape)
-    Ipp = _fd_corner(I, d1, i1 + 1, d2, i2 + 1, shape)
-    Ipm = _fd_corner(I, d1, i1 + 1, d2, i2 - 1, shape)
-    Imp = _fd_corner(I, d1, i1 - 1, d2, i2 + 1, shape)
-    Imm = _fd_corner(I, d1, i1 - 1, d2, i2 - 1, shape)
-
-    if coefficient >= 0
-        w1 = coefficient / (2 * dx1p * dx2p)
-        _mvd_add_weight!(rows, cols, vals, row, L[Ipp], w1)
-        _mvd_add_weight!(rows, cols, vals, row, L[Ip0], -w1)
-        _mvd_add_weight!(rows, cols, vals, row, L[I0p], -w1)
-        _mvd_add_weight!(rows, cols, vals, row, L[I00], w1)
-
-        w2 = coefficient / (2 * dx1m * dx2m)
-        _mvd_add_weight!(rows, cols, vals, row, L[I00], w2)
-        _mvd_add_weight!(rows, cols, vals, row, L[Im0], -w2)
-        _mvd_add_weight!(rows, cols, vals, row, L[I0m], -w2)
-        _mvd_add_weight!(rows, cols, vals, row, L[Imm], w2)
-    else
-        w1 = -coefficient / (2 * dx1p * dx2m)
-        _mvd_add_weight!(rows, cols, vals, row, L[Ipm], w1)
-        _mvd_add_weight!(rows, cols, vals, row, L[Ip0], -w1)
-        _mvd_add_weight!(rows, cols, vals, row, L[I0m], -w1)
-        _mvd_add_weight!(rows, cols, vals, row, L[I00], w1)
-
-        w2 = -coefficient / (2 * dx1m * dx2p)
-        _mvd_add_weight!(rows, cols, vals, row, L[I00], w2)
-        _mvd_add_weight!(rows, cols, vals, row, L[Im0], -w2)
-        _mvd_add_weight!(rows, cols, vals, row, L[I0p], -w2)
-        _mvd_add_weight!(rows, cols, vals, row, L[Imp], w2)
+    # the stencil whose off-diagonal corner weights have the sign of the covariance
+    direction = coefficient >= 0 ? :up : :down
+    for (J, weight) in _fd_cross_stencil(I, d1, d2, x1, x2, shape, direction)
+        _mvd_add_weight!(rows, cols, vals, row, L[J], coefficient * weight)
     end
     return nothing
 end
 
 """
-    generator(X::MultivariateDiffusionProcess; check = :throw, check_tol = 1e-12)
+    generator(X::MultivariateDiffusionProcess; check = :throw, check_tol = nothing)
 
 Assemble the sparse infinitesimal generator matrix. The matrix acts on `vec(f)`,
 where `f` is an array on the tensor grid described by `state_space(X)`.
 
 By default, throws an error if the finite-difference stencil creates a negative
 off-diagonal entry. Use `check = :warn` to return the matrix with a warning, or
-`check = false` to skip the check.
+`check = false` to skip the check. Entries above `-check_tol` are treated as rounding; by
+default, the tolerance scales with the diagonal of the matrix, as in [`check_generator`](@ref).
 """
-function generator(X::MultivariateDiffusionProcess; check = :throw, check_tol = 1e-12)
+function generator(X::MultivariateDiffusionProcess; check = :throw, check_tol = nothing)
     grid = X.grid
     names = keys(grid)
     N = length(names)
@@ -258,6 +227,9 @@ function generator(X::MultivariateDiffusionProcess; check = :throw, check_tol = 
     if check_mode !== false
         check_mode ∈ (:throw, :warn) ||
             throw(ArgumentError("`check` must be `:throw`, `:warn`, `true`, or `false`"))
+        if check_tol === nothing
+            check_tol = _default_atol(A)
+        end
         check_rows, check_cols, check_vals = findnz(A)
         for k in eachindex(check_vals)
             if check_rows[k] != check_cols[k] && check_vals[k] < -check_tol

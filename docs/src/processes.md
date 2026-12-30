@@ -12,7 +12,7 @@ All process types implement the same basic interface:
 
 All built-in process types subtype `ContinuousTimeMarkovProcess{N}`, where `N` is the number of tensor-product state-space axes. A scalar diffusion or finite-state chain has `N == 1`; a product of two scalar processes has `N == 2`. Arrays are flattened in Julia's column-major order when applying `generator(X)`.
 
-`generator(X)` checks that the discretized operator is a valid Markov generator: rows must sum to zero and off-diagonal entries must be non-negative transition rates. Use `generator(X; check = :warn)` or `check = false` only when you intentionally want the raw finite-difference operator without a Markov-process interpretation.
+`generator(X)` returns a valid Markov generator: rows sum to zero and off-diagonal entries are non-negative transition rates. This holds by construction for scalar diffusions, and for products and switching processes built from valid generators. It can fail for a [`MultivariateDiffusionProcess`](@ref) with correlated states, in which case `generator(X)` throws an error; for this type only, use `generator(X; check = :warn)` or `check = false` when you intentionally want the raw finite-difference operator without a Markov-process interpretation. A hand-written [`ContinuousTimeMarkovChain`](@ref) matrix is checked when the chain is constructed.
 
 ```@example processes
 using InfinitesimalGenerators

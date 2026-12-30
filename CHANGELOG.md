@@ -1,5 +1,48 @@
 # Changelog
 
+## 3.3.2
+
+### Fixed
+- `cgf`, `cgf_eigenvector`, `tail_index`, and `principal_eigenvalue` could silently return an
+  eigenvalue that is not the principal one, typically when growth is non-monotone in the
+  state. For an Ornstein–Uhlenbeck state with hump-shaped growth, the tail index was 1.13
+  instead of 0.52. `principal_eigenvalue` now uses Noda iteration, whose shifts are upper
+  bounds on the principal eigenvalue, instead of Rayleigh quotient shifts.
+- Derivatives with dual numbers (ForwardDiff) were silently zero for `cgf` at `ξ = 0` and for
+  `tail_index`. Both are now correct.
+- `stationary_distribution` no longer fails when the first state is transient or has negligible
+  mass (e.g. a zero-volatility process drifting to an interior steady state). Transient states
+  get zero mass. Several closed classes of states still throw an `ArgumentError`, and are now
+  detected reliably.
+- Correlations above one are rejected whatever the size of the volatilities, in
+  `AdditiveFunctional` and `MultivariateDiffusionProcess`. The tolerance was absolute, so any
+  correlation was accepted when volatilities were small. `AdditiveFunctionalDiffusion` did not
+  check `ρ` at all.
+- `generator(::MultivariateDiffusionProcess)` no longer mistakes rounding errors for negative
+  transition rates: the default `check_tol` scales with the diagonal of the matrix.
+- `CoxIngersollRoss()` threw an error, because its default parameters violated the Feller
+  condition. The default `σ` is now `0.1` instead of `1.0`.
+- `tail_index(μ, σ; δ)` returns `Inf` instead of a negative number when `σ = 0` and `μ < 0`,
+  and no longer depends on the sign of `σ`.
+
+### Changed
+- `principal_eigenvalue` and `cgf_eigenvector(m, ξ, :right)` always return an eigenvector with
+  unit Euclidean norm. At `ξ = 0`, its first element was normalized to one instead.
+- `principal_eigenvalue` no longer throws on a reducible generator: the principal eigenvalue is
+  still well defined. `stationary_distribution` still throws.
+- `tail_index` finishes with a Newton step, which makes it more accurate than `xatol`.
+- `stationary_distribution` is much faster for sparse generators (3.8s to about 0.1s on a
+  150 × 150 grid), because it no longer slices a lazy transpose.
+- `FirstDerivative` and `SecondDerivative` are type-stable when the grid axes have different
+  types (e.g. a range and a vector).
+- `tail_index` uses `Roots.find_zero` instead of `fzero`, which Roots 3 deprecates.
+
+## 3.3.1
+
+- Allow Roots 3.
+- Documentation: explain why implicit time steps and upwinding preserve the probabilistic
+  interpretation of the discretized process.
+
 ## 3.3.0
 
 ### Added

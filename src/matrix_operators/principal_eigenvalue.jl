@@ -1,89 +1,92 @@
-# exceptions thrown by the various `\` methods (dense LAPACK, tridiagonal, sparse UMFPACK)
-# when the matrix is exactly singular; ZeroPivotException only exists on Julia ≥ 1.7
-_is_singular_exception(e) =
-    e isa SingularException || e isa LAPACKException ||
-    (isdefined(LinearAlgebra, :ZeroPivotException) && e isa LinearAlgebra.ZeroPivotException)
-
 """
     principal_eigenvalue(𝔸; r0 = ones(size(𝔸, 1)), η0 = nothing, maxiter = 100, tol = 1e-12)
 
 Compute the principal eigenvalue and eigenvector of a Metzler matrix 𝔸
 (i.e. a matrix with non-negative off-diagonal entries), returned as a tuple `(η, r)`.
+The eigenvector has unit Euclidean norm.
 
 By Perron-Frobenius, the eigenvalue η with largest real part is real,
-and the corresponding eigenvector r is strictly positive. Metzlerity is what makes this
+and the corresponding eigenvector r is positive. Metzlerity is what makes this
 hold — generators and tilted generators both satisfy it — so the matrix is checked on
 entry, with a warning if an off-diagonal entry is negative (results may still be accurate
 when the violation is small).
 
-Two cases:
-1. If rows or columns sum to zero (𝔸 is a generator, or its transpose), then η = 0.
-   The eigenvector is found by solving 𝔸r = 0 with r[1] = 1; the row-sum test is scaled
-   by the size of the diagonal, so it is robust to the rounding of generator assembly.
-   If that solve is singular, the generator is reducible (it has states that do not
-   communicate), the stationary eigenvector is not unique, and an `ArgumentError` says so.
-2. Otherwise, η is found by inverse iteration with Rayleigh quotient updates.
-   At each step, we solve (𝔸 - σI)w = r, normalize w, and update the shift σ
-   via the Rayleigh quotient σ = r'𝔸r. This converges cubically to a nearby
-   eigenvalue. The initial shift is the max row sum — a Gershgorin upper bound
-   on the real part of the spectrum. When 𝔸 has a real spectrum (e.g. the
-   tridiagonal generators of 1-D diffusions, which are similar to symmetric
-   matrices), the eigenvalue nearest that shift is the principal one, so the
-   iteration lands on η. For a general Metzler matrix with complex eigenvalues
-   this is not guaranteed; pass `η0` to start from a known bound if needed.
-   If a shift lands exactly on an eigenvalue (e.g. the Gershgorin bound when all
-   row sums are equal, so the bound is attained), it is nudged by `tol` to keep
-   the solve nonsingular; the Rayleigh quotient then recovers the exact eigenvalue.
-   For tridiagonal 𝔸, each iteration costs O(n).
+The method is Noda iteration (Noda 1971): inverse iteration in which each shift is an upper
+bound on η, so that it converges to the principal eigenvalue rather than to another one. If
+𝔸 is reducible (some states do not communicate), η is still well defined but the
+eigenvector may not be unique.
+
+`r0` is an initial guess for the eigenvector and `η0` for the eigenvalue; by default, the
+iteration starts from the largest row sum. For tridiagonal 𝔸, each iteration costs O(n).
 """
 function principal_eigenvalue(𝔸::AbstractMatrix; r0 = ones(size(𝔸, 1)), η0 = nothing, maxiter = 100, tol = 1e-12)
     check_metzler(𝔸)
-    o = float(real(one(eltype(𝔸))))
-    # scaled like `_default_atol` but tighter: it only needs to absorb the rounding of
-    # generator assembly, without misclassifying weakly tilted generators as generators
-    atol_generator = 1000 * eps(o) * max(o, maximum(abs, diag(𝔸)))
-    if (maximum(abs.(sum(𝔸, dims = 1))) < atol_generator) || (maximum(abs.(sum(𝔸, dims = 2))) < atol_generator)
-        # rows or columns sum to zero (a generator or its transpose) → η = 0,
-        # solve 𝔸r = 0 with r[1] = 1
-        r = try
-            if 𝔸 isa Tridiagonal
-                [1.0 ; - Tridiagonal(𝔸.dl[2:end], 𝔸.d[2:end], 𝔸.du[2:end]) \ vec(𝔸[2:end, 1])]
-            else
-                [1.0 ; - 𝔸[2:end, 2:end] \ collect(𝔸[2:end, 1])]
-            end
-        catch e
-            _is_singular_exception(e) || rethrow()
-            throw(ArgumentError("could not compute the zero eigenvector: the generator appears " *
-                "reducible (it has states that do not communicate), so the stationary eigenvector " *
-                "is not unique. Restrict the process to a single communicating class."))
-        end
-        return zero(o), abs.(r)
-    else
-        # Inverse iteration with Rayleigh quotient updates
-        r = collect(float.(r0))
-        r ./= sqrt(r' * r)
-        η = η0 !== nothing ? float(η0) : maximum(sum(𝔸, dims = 2))
-        for _ in 1:maxiter
-            w = nothing
-            try
-                w0 = (𝔸 - η * I) \ r
-                all(isfinite, w0) && (w = w0)
-            catch e
-                _is_singular_exception(e) || rethrow()
-            end
-            if w === nothing
-                # η is exactly an eigenvalue: nudge the shift so the solve is nonsingular;
-                # the Rayleigh quotient below recovers the exact eigenvalue
-                w = (𝔸 - (η + tol * (1 + abs(η))) * I) \ r
-            end
-            r = w ./ sqrt(w' * w)
-            η_new = r' * (𝔸 * r)
-            if abs(η_new - η) < tol * (1 + abs(η_new))
-                return η_new, abs.(r)
-            end
-            η = η_new
-        end
-        @warn "Inverse iteration did not converge in $maxiter iterations"
-        return η, abs.(r)
+    if 𝔸 isa Union{Adjoint, Transpose}
+        # the sparse solver needs an actual matrix, not a lazy transpose
+        𝔸 = copy(𝔸)
     end
+    o = float(real(one(eltype(𝔸))))
+    # size of the rounding errors made when multiplying by 𝔸
+    rounding = 100 * eps(o) * max(o, maximum(abs, diag(𝔸)))
+
+    # Noda iteration.
+    #
+    # Inverse iteration solves (σI - 𝔸)w = r and replaces r by w, normalized. It converges to
+    # the eigenvector whose eigenvalue is closest to the shift σ, so everything hinges on σ.
+    # The usual choice, the Rayleigh quotient σ = r'𝔸r, converges fast but can converge to the
+    # wrong eigenvalue: when r is still far from the principal eigenvector, r'𝔸r is an average
+    # of 𝔸 over states, which can lie well below η and next to another eigenvalue. This can
+    # happen when growth is non-monotone in the state.
+    #
+    # Noda's shift avoids this. For any positive vector r (Collatz-Wielandt),
+    #     min_i (𝔸r)_i / r_i  ≤  η  ≤  max_i (𝔸r)_i / r_i.
+    # (If x_t is the Markov process and 𝔸 its tilted generator, (𝔸r)_i / r_i is the local growth
+    # rate of r in state i, and the long-run growth rate η lies between the lowest and the
+    # highest local growth rates.) Take the upper bound as the shift. Then:
+    # - no eigenvalue is above σ, so the closest one to σ is η;
+    # - σI - 𝔸 is an M-matrix, so its inverse is non-negative: w is positive whenever r is, and
+    #   the bounds hold again at the next step;
+    # - the upper bound decreases at each step, and converges quadratically to η;
+    # - the gap between the two bounds measures the error on η, which gives a stopping rule.
+    r = collect(float.(r0)) .* o
+    r = r ./ sqrt(r' * r)
+    if η0 === nothing
+        # the upper bound for r = ones
+        shift = maximum(𝔸 * fill(o, size(𝔸, 2)))
+    else
+        # `η0` need not be an upper bound: |w| is positive, so the next shift is one anyway
+        shift = float(η0) * o
+    end
+    η = shift
+    upper = oftype(o, Inf)
+    converged = false
+    # With dual numbers (automatic differentiation), convergence is assessed on values, and
+    # derivatives lag behind: take a few extra steps for first and second derivatives to
+    # converge too.
+    extra_steps = o isa AbstractFloat ? 0 : 5
+    for _ in 1:maxiter
+        # stay slightly above the bound: at convergence, σI - 𝔸 would be singular. Extra steps
+        # stay further above, since rounding errors on derivatives scale with 1 / (σ - η).
+        margin = (converged ? 1e-9 : tol) * (1 + abs(shift)) + rounding
+        w = ((shift + margin) * I - 𝔸) \ r
+        # w is positive up to rounding and underflow
+        r = max.(abs.(w) ./ sqrt(w' * w), floatmin(eps(o)) / eps(o))
+        𝔸r = 𝔸 * r
+        η_old, η = η, (r' * 𝔸r) / (r' * r)
+        lower_new, upper_new = extrema(𝔸r ./ r)
+        if converged
+            extra_steps -= 1
+        else
+            atol = tol * (1 + abs(η)) + rounding
+            # The second condition is for reducible matrices: `lower_new` can remain below η
+            # because it picks up states that do not communicate with the principal ones.
+            converged = (upper_new - lower_new <= atol) ||
+                (upper_new >= upper - atol && abs(η - η_old) <= atol)
+        end
+        converged && extra_steps == 0 && return η, r
+        upper = min(upper, upper_new)
+        shift = converged ? η : upper
+    end
+    @warn "Inverse iteration did not converge in $maxiter iterations"
+    return η, r
 end
