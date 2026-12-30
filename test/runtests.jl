@@ -1,4 +1,4 @@
-using InfinitesimalGenerators, Test, Statistics, LinearAlgebra, SparseArrays, Expokit
+using InfinitesimalGenerators, Test, Statistics, LinearAlgebra, Random, SparseArrays, Expokit
 import Aqua, ForwardDiff
 
 # Shared Ornstein–Uhlenbeck process used across several test sets
@@ -88,6 +88,8 @@ end
     @test_throws ArgumentError stationary_distribution(X; δ = 1e-2, rebirth = zeros(length(X)))
     ψ_rebirth = zeros(length(X)); ψ_rebirth[1] = 1.0
     @test stationary_distribution(X; δ = 1e-2, rebirth = ψ_rebirth) ≈
+          (1e-2 * I - Matrix(generator(X))') \ (1e-2 .* ψ_rebirth)
+    @test stationary_distribution(X; δ = 1e-2, rebirth = ψ_rebirth) ≈
           stationary_distribution(X; δ = 1e-2, ψ = ψ_rebirth)   # deprecated keyword still works
     @test_throws ArgumentError stationary_distribution(X; δ = 1e-2, rebirth = ψ_rebirth, ψ = ψ_rebirth)
     @test_throws ArgumentError DiffusionProcess([0.0], [0.0], [1.0])
@@ -101,6 +103,34 @@ end
     @test size(C) == (2,)
     @test length(C) == 2
     @test stationary_distribution(C) ≈ [2 / 3, 1 / 3]
+
+    # transient states get zero mass, wherever they are: here everyone drifts to x = 1
+    x_det = range(0, 2, length = 21)
+    g_det = stationary_distribution(DiffusionProcess(x_det, 1 .- x_det, zeros(21)))
+    @test g_det ≈ (1:21 .== 11)
+    @test stationary_distribution([-1.0 1.0 0.0; 0.0 -1.0 1.0; 0.0 1.0 -1.0]) ≈ [0.0, 0.5, 0.5]
+    # the first state has negligible mass (the density is a power law with a huge exponent)
+    x_geo = exp.(range(-8, 8, length = 500))
+    g_geo = stationary_distribution(DiffusionProcess(x_geo, 0.2 .* x_geo, 0.02 .* x_geo))
+    @test sum(g_geo) ≈ 1
+    @test argmax(g_geo) == 500
+    # detailed balance pins down the masses of a one-dimensional diffusion, including in the tails
+    A_db = generator(X)
+    g_db = stationary_distribution(X)
+    @test g_db[1:end-1] .* A_db.du ≈ g_db[2:end] .* A_db.dl rtol = 1e-8
+    @test all(isapprox.(g_db[1:end-1] .* A_db.du, g_db[2:end] .* A_db.dl; rtol = 1e-6))
+    # several closed classes: informative error, also when a state is transient
+    Ared = [-1.0 1.0 0.0 0.0; 1.0 -1.0 0.0 0.0; 0.0 0.0 -1.0 1.0; 0.0 0.0 1.0 -1.0]
+    for A in (Ared, sparse(Ared), [-0.7 0.3 0.4; 0.0 0.0 0.0; 0.0 0.0 0.0])
+        err = try
+            stationary_distribution(A)
+            nothing
+        catch err
+            err
+        end
+        @test err isa ArgumentError
+        @test occursin("reducible", sprint(showerror, err))
+    end
 end
 
 
@@ -288,6 +318,15 @@ end
     @test Gnonmonotone_warn == Gnonmonotone
     @test minimum([Gnonmonotone[i, j] for i in axes(Gnonmonotone, 1), j in axes(Gnonmonotone, 2) if i != j]) < 0
     @test_throws ArgumentError generator(Xnonmonotone; check = :invalid)
+    # perfectly correlated states are at the boundary of the monotonicity condition: rounding
+    # must not be mistaken for a negative rate, whatever the size of the transition rates
+    for n in (11, 101)
+        x_eq = range(0, 1, length = n)
+        Xperfect = MultivariateDiffusionProcess((; x = x_eq, y = x_eq);
+            drift = (; x = 0.0, y = 0.0), variance = (; x = 0.3, y = 0.3), covariance = (; xy = 0.3))
+        @test generator(Xperfect) isa SparseMatrixCSC
+    end
+    @test_throws ArgumentError generator(Xnonmonotone; check_tol = 1e-12)
 
     # `check` forwards from the process-level operators to `generator`
     @test_throws ArgumentError stationary_distribution(Xnonmonotone)
@@ -300,6 +339,18 @@ end
         variance = variance, covariance = (; x = ones(length(xs), length(ys))))
     @test_throws ArgumentError MultivariateDiffusionProcess(grid; drift = drift,
         variance = variance, covariance = (; xy = 2.0 .* ones(length(xs), length(ys))))
+    # the bound on correlations does not depend on the units of the states
+    for scale in (1.0, 1e-4, 1e-10)
+        variance2 = (; x = scale, y = scale)
+        @test_throws ArgumentError MultivariateDiffusionProcess(grid; drift = drift,
+            variance = variance2, covariance = (; xy = 1.01 * scale))
+        @test MultivariateDiffusionProcess(grid; drift = drift,
+            variance = variance2, covariance = (; xy = scale)) isa MultivariateDiffusionProcess
+        # three states: each pairwise correlation is admissible, but not the three together
+        Σ3(ρ) = scale .* [1 ρ ρ; ρ 1 -ρ; ρ -ρ 1]
+        @test InfinitesimalGenerators._check_psd(Σ3(0.49))
+        @test !InfinitesimalGenerators._check_psd(Σ3(0.51))
+    end
     @test_throws ArgumentError MultivariateDiffusionProcess(Dict(:x => xs, :y => ys);
         drift = drift, variance = variance)
     @test_throws ArgumentError MultivariateDiffusionProcess(grid;
@@ -335,10 +386,32 @@ end
     ts = range(0, stop = 200, step = 1/10)
     u = feynman_kac(tilted_generator(m, 1), ts; direction = :forward, ψ = ones(length(m.X)))
     @test log.(stationary_distribution(X)' * u[:, end]) ./ ts[end] ≈ η atol = 1e-2
+    @test_throws ArgumentError cgf_eigenvector(m, 1, :middle)
     # deprecated closure form still works
     η_dep, r_dep = cgf(m)(1)
     @test η_dep ≈ η
     @test_throws ArgumentError cgf(m; eigenvector = :middle)(1)
+    # the right eigenvector has unit norm for every ξ, including ξ = 0
+    @test norm(r) ≈ 1
+    @test norm(cgf_eigenvector(m, 0)[2]) ≈ 1
+    @test sum(cgf_eigenvector(m, 0, :left)[2]) ≈ 1
+    @test cgf_eigenvector(m, 0, :left)[2] ≈ stationary_distribution(X) rtol = 1e-6
+end
+
+
+@testset "cgf with non-monotone growth" begin
+    # growth is highest in the middle of the state space: the Rayleigh quotient of the initial
+    # guess is close to an eigenvalue that is not the principal one
+    Xh = OrnsteinUhlenbeck(; κ = 0.1, σ = 0.2, length = 100)
+    mh = AdditiveFunctional(Xh; drift = 0.5 .* cos.(6 .* Xh.x) .- 0.02, variance = 0.01)
+    Λh(ξ) = maximum(real, eigvals(Matrix(tilted_generator(mh, ξ))))
+    for ξ in (0.5, 1.0, 2.0, 5.0)
+        ηh, rh = cgf_eigenvector(mh, ξ)
+        @test ηh ≈ Λh(ξ) atol = 1e-9
+        @test norm(tilted_generator(mh, ξ) * rh .- ηh .* rh) <= 1e-8
+        @test cgf_eigenvector(mh, ξ, :left)[1] ≈ Λh(ξ) atol = 1e-9
+    end
+    @test Λh(tail_index(mh; δ = 0.05)) ≈ 0.05 atol = 1e-6
 end
 
 
@@ -416,6 +489,8 @@ end
     m = AdditiveFunctional(Xc, Xc.x, zeros(length(Xc.x)))
     η_analytic = gbar * κ^2 / σ_cir^2 * (1 - sqrt(1 - 2 * σ_cir^2 / κ^2))
     @test cgf(m, 1.0) ≈ η_analytic rtol = 1e-2
+    # the default parameters satisfy the Feller condition
+    @test CoxIngersollRoss() isa DiffusionProcess
 end
 
 
@@ -429,12 +504,22 @@ end
     m_pos = AdditiveFunctional(Xs, Xs.x, 0.01 .* ones(length(Xs.x)))
     @test tilted_generator(m_kw, 1.3) ≈ tilted_generator(m_pos, 1.3)
 
-    # the legacy AdditiveFunctionalDiffusion type agrees, including ρ ≠ 0
+    # correlated noise tilts the drift of the state
     m_ρ = AdditiveFunctional(Xs, Xs.x, 0.01 .* ones(length(Xs.x)); ρ = 0.5)
-    m_afd = AdditiveFunctionalDiffusion(Xs, collect(Xs.x), 0.01 .* ones(length(Xs.x)); ρ = 0.5)
     @test m_ρ.covariance ≈ 0.5 .* 0.01 .* Xs.σx
+    @test tilted_generator(m_ρ, 2.0) ≈ Diagonal(2.0 .* Xs.x .+ 0.5 * 2.0^2 * 0.01^2) +
+        generator(DiffusionProcess(Xs.x, Xs.μx .+ 2.0 * 0.5 * 0.01 .* Xs.σx, Xs.σx))
+    # the legacy AdditiveFunctionalDiffusion type agrees, including ρ ≠ 0
+    m_afd = AdditiveFunctionalDiffusion(Xs, collect(Xs.x), 0.01 .* ones(length(Xs.x)); ρ = 0.5)
     @test tilted_generator(m_ρ, 2.0) ≈ tilted_generator(m_afd, 2.0)
     @test cgf(m_ρ, 1.0) ≈ cgf(m_afd, 1.0) atol = 1e-10
+    @test generator(m_ρ) ≈ generator(m_afd) ≈ tilted_generator(m_ρ, 1)
+    @test_throws ArgumentError AdditiveFunctionalDiffusion(Xs, collect(Xs.x), 0.01 .* ones(length(Xs.x)); ρ = 1.01)
+    # correlations above one are rejected, however small the volatilities
+    for σm in (0.1, 0.001, 1e-6)
+        @test_throws ArgumentError AdditiveFunctional(Xs, Xs.x, fill(σm, length(Xs)); ρ = 1.01)
+        @test AdditiveFunctional(Xs, Xs.x, fill(σm, length(Xs)); ρ = 1.0) isa AdditiveFunctional
+    end
 
     # the generic path (raw generator wrapped in a chain) agrees with the diffusion path
     Zx = ContinuousTimeMarkovChain(collect(Xs.x), Matrix(generator(Xs)))
@@ -539,6 +624,20 @@ end
     @test SecondDerivative(grid, f, 1, 2; direction = :backward) == fxy_down
     @test_throws ArgumentError FirstDerivative(x, y; direction = :sideways)
 
+    # indexing is type-stable even when the axes have different types
+    mixed_grid = (xs, collect(ys))
+    for D in (FirstDerivative(mixed_grid, f, 1), SecondDerivative(mixed_grid, f, 2),
+              SecondDerivative(mixed_grid, f, 1, 2; direction = :down))
+        @test (@inferred D[15, 20]) isa Float64
+    end
+    @test SecondDerivative(mixed_grid, f, 1, 2; direction = :down) ≈ fxy_down
+
+    # the generator of a correlated diffusion applies the same cross-derivative stencil
+    Xcross = MultivariateDiffusionProcess(named_grid; drift = (; x = 0.0, y = 0.0),
+        variance = (; x = 1.0, y = 1.0), covariance = (; xy = -0.3))
+    @test reshape(generator(Xcross; check = false) * vec(f), size(f)) ≈
+        0.5 .* fxx .+ 0.5 .* fyy .- 0.3 .* fxy_down
+
     # cross derivatives do not take boundary conditions
     @test_throws ArgumentError SecondDerivative(grid, f, 1, 2; bc = (1, 0))
 end
@@ -599,16 +698,24 @@ end
     @test η_r ≈ 0.21 atol = 1e-10
     η_l, l_l = cgf_eigenvector(CustomAdditiveFunctional(), 0.7, :left)
     @test sum(l_l) ≈ 1.0
-    # reducible generator: informative error instead of a bare SingularException
+    # reducible matrices still have a well-defined principal eigenvalue
     Ared = [-1.0 1.0 0.0 0.0; 1.0 -1.0 0.0 0.0; 0.0 0.0 -1.0 1.0; 0.0 0.0 1.0 -1.0]
-    err = try
-        principal_eigenvalue(Ared)
-        nothing
-    catch err
-        err
+    @test principal_eigenvalue(Ared)[1] ≈ 0.0 atol = 1e-10
+    @test principal_eigenvalue(Ared + Diagonal([0.1, 0.1, 0.3, 0.3]))[1] ≈ 0.3 atol = 1e-10
+    # random Metzler matrices, including with complex eigenvalues
+    rng = MersenneTwister(1)
+    for _ in 1:200
+        B = rand(rng, 6, 6) .* (rand(rng, 6, 6) .< 0.4)
+        B[diagind(B, 1)] .+= 0.05
+        B[6, 1] += 0.05
+        B[diagind(B)] .= 5 .* randn(rng, 6)
+        η_B, r_B = principal_eigenvalue(B)
+        @test η_B ≈ maximum(real, eigvals(B)) atol = 1e-8
+        @test all(r_B .> 0)
+        # the initial guess for the eigenvalue affects speed, not the result
+        @test principal_eigenvalue(B; η0 = η_B - 1)[1] ≈ η_B atol = 1e-8
+        @test principal_eigenvalue(B')[1] ≈ η_B atol = 1e-8
     end
-    @test err isa ArgumentError
-    @test occursin("reducible", sprint(showerror, err))
 end
 
 
@@ -625,6 +732,18 @@ end
     end
     @test err isa ArgumentError
     @test occursin("bracket", sprint(showerror, err))
+end
+
+
+@testset "tail_index closed form" begin
+    # ζ solves (μ - σ²/2) ζ + σ²/2 ζ² = δ, and only depends on σ²
+    ζ_cf = tail_index(0.02, 0.1; δ = 0.05)
+    @test (0.02 - 0.1^2 / 2) * ζ_cf + 0.1^2 / 2 * ζ_cf^2 ≈ 0.05
+    @test tail_index(0.02, -0.1; δ = 0.05) ≈ ζ_cf
+    # without volatility, there is a tail only if units grow
+    @test tail_index(0.02, 0.0; δ = 0.05) ≈ 2.5
+    @test tail_index(-0.02, 0.0; δ = 0.05) == Inf
+    @test tail_index(0.0, 0.0; δ = 0.05) == Inf
 end
 
 
@@ -646,6 +765,17 @@ end
     m_ad = AdditiveFunctional(X, X.x .+ 0.01, 0.05 .* ones(length(X.x)))
     Λad = ξ -> cgf(m_ad, ξ)
     @test ForwardDiff.derivative(Λad, 1.0) ≈ (Λad(1.0 + h) - Λad(1.0 - h)) / (2h) rtol = 1e-4
+
+    # at ξ = 0, the slope of the cgf is average growth and its curvature the long-run variance
+    @test ForwardDiff.derivative(Λad, 0.0) ≈ sum(stationary_distribution(X) .* m_ad.drift) rtol = 1e-8
+    dΛad = ξ -> ForwardDiff.derivative(Λad, ξ)
+    @test ForwardDiff.derivative(dΛad, 0.0) ≈ (dΛad(1e-4) - dΛad(-1e-4)) / 2e-4 rtol = 1e-4
+
+    # tail index: derivatives with respect to the death rate and to average growth
+    ζδ = δ -> tail_index(AdditiveFunctional(X, X.x .- 0.03, 0.05 .* ones(length(X.x))); δ = δ)
+    ζμ = μ -> tail_index(AdditiveFunctional(X, X.x .+ μ, 0.05 .* ones(length(X.x))); δ = 0.02)
+    @test ForwardDiff.derivative(ζδ, 0.02) ≈ (ζδ(0.02 + 1e-4) - ζδ(0.02 - 1e-4)) / 2e-4 rtol = 1e-4
+    @test ForwardDiff.derivative(ζμ, -0.03) ≈ (ζμ(-0.03 + 1e-4) - ζμ(-0.03 - 1e-4)) / 2e-4 rtol = 1e-4
 
     # generator assembly is generic in eltype
     d1 = ForwardDiff.Dual(1.0, 1.0)

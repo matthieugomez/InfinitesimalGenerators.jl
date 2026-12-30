@@ -2,10 +2,10 @@ module InfinitesimalGenerators
 
 using SpecialFunctions: erfcinv, gamma_inc_inv
 using FillArrays: Ones
-using LinearAlgebra: LinearAlgebra, Adjoint, Diagonal, LAPACKException, SingularException, Transpose, Tridiagonal, I, Symmetric, diag, eigmin, factorize, kron, ldiv!
+using LinearAlgebra: Adjoint, Diagonal, Transpose, Tridiagonal, I, Symmetric, diag, eigmin, factorize, kron, ldiv!
 using PrecompileTools: @compile_workload
-using SparseArrays: blockdiag, findnz, sparse, spzeros
-using Roots: fzero
+using SparseArrays: blockdiag, findnz, nonzeros, nzrange, rowvals, sparse, spzeros
+using Roots: find_zero
 
 include("derivatives.jl")
 include("matrix_operators/check_generator.jl")
